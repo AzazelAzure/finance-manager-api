@@ -66,3 +66,5 @@ finance/data/
 finance/logs/
 profiler_html/
 logs/
+# collectstatic output
+staticfiles/
