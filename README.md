@@ -92,8 +92,11 @@ Keep Redis running for the tests too; some request-level tests use it. CI runs t
 
 ```bash
 docker build -t finance-manager-api .
-docker run -p 8000:8000 -e SECRET_KEY=change-me -e REDIS_URL=redis://host.docker.internal:6379/0 finance-manager-api
+docker run -p 8000:8000 -e SECRET_KEY=change-me -e REDIS_URL=redis://host.docker.internal:6379/0 \
+  -e RUN_MIGRATIONS=1 finance-manager-api
 ```
+
+The image serves the app with Gunicorn and bundles static files with WhiteNoise. It does not migrate on start unless `RUN_MIGRATIONS=1`; deployed stacks should run `python manage.py migrate` once per release as a separate step so two containers never race on the schema. Set `DJANGO_SERVER=runserver` to use Django's development server instead.
 
 ## API at a glance
 
@@ -132,6 +135,9 @@ curl http://localhost:8000/finance/appprofile/snapshot/ \
 | `REDIS_URL` | `redis://localhost:6379/0` | Cache, throttling, Celery broker |
 | `DB_ENGINE`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | SQLite | Set for PostgreSQL |
 | `CORS_ALLOWED_ORIGINS` | local dev ports and the app's domains | Comma-separated |
+| `REQUIRE_POSTGRES` | off | Set to `1` to fail at startup unless the PostgreSQL variables are all set, instead of silently using SQLite |
+| `OBSERVABILITY_TRUST_PROXY_IP` | off | Set to `1` behind a trusted proxy that overwrites `CF-Connecting-IP`/`X-Forwarded-For`; also used for login lockout IPs |
+| `RUN_MIGRATIONS`, `DJANGO_SERVER`, `GUNICORN_WORKERS` | `0`, `gunicorn`, `3` | Container entrypoint behaviour |
 
 Client build gating and idempotency settings for the PWA are described in [docs/API.md](docs/API.md#pwa-write-contract).
 
@@ -143,7 +149,6 @@ I designed this API and wrote its base by hand: the architecture and layering, t
 
 Feature-complete for the original product scope and in maintenance. Known gaps:
 
-- The Docker image starts Django's development server; production should run behind Gunicorn or Uvicorn.
 - API paths are not versioned (`/v1/`); versions are tracked by release tags and `CHANGELOG.md`.
 
 ## Related repositories

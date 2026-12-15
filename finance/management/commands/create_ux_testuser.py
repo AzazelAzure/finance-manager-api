@@ -9,12 +9,13 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Sum
 from django.utils import timezone
 
 from finance.logic.fincalc import Calculator
+from finance.logic.source_linkage import generate_source_id
 from finance.models import (
     AppProfile,
+    BalanceSnapshot,
     Category,
     FinancialSnapshot,
     PaymentSource,
@@ -47,6 +48,15 @@ CATEGORIES = [
 TAGS = ["recurring", "essential", "discretionary", "reimbursable"]
 
 
+DEFAULT_SEED_MONTHS = 36
+
+
+def _month_starts(today: date, months: int) -> list[date]:
+    """First day of each of the last ``months`` calendar months, oldest first, ending with today's month."""
+    base = today.year * 12 + (today.month - 1)
+    return [date((base - back) // 12, (base - back) % 12 + 1, 1) for back in range(months - 1, -1, -1)]
+
+
 class Command(BaseCommand):
     help = "Create or reset the ux_demo test user with realistic seeded data."
 
@@ -55,6 +65,12 @@ class Command(BaseCommand):
         parser.add_argument("--email", default="ux_demo@internal.test")
         parser.add_argument("--password", default=os.getenv("UX_DEMO_PASSWORD", "UxDemo2026!"))
         parser.add_argument("--reset", action="store_true", help="Delete and reseed domain data if user exists")
+        parser.add_argument(
+            "--months",
+            type=int,
+            default=DEFAULT_SEED_MONTHS,
+            help=f"Months of transaction history to seed, ending this month (default {DEFAULT_SEED_MONTHS})",
+        )
         parser.add_argument(
             "--confirm-not-prod",
             action="store_true",
@@ -70,6 +86,9 @@ class Command(BaseCommand):
         email = options["email"]
         password = options["password"]
         reset = options["reset"]
+        months = options["months"]
+        if months < 1:
+            raise CommandError("--months must be at least 1.")
 
         user = User.objects.filter(username=username).first()
         if user and reset:
@@ -101,9 +120,10 @@ class Command(BaseCommand):
         self._seed_sources(uid)
         self._seed_categories(uid)
         self._seed_tags(uid)
-        tx_count = self._seed_transactions(uid)
+        tx_count = self._seed_transactions(uid, months)
         self._seed_upcoming(uid)
         self._recompute_balances(uid, profile)
+        self._seed_balance_history(uid)
 
         self.stdout.write(
             self.style.SUCCESS(
@@ -113,6 +133,7 @@ class Command(BaseCommand):
 
     def _clear_domain_data(self, uid: str) -> None:
         Transaction.objects.filter(uid=uid).delete()
+        BalanceSnapshot.objects.filter(uid=uid).delete()
         UpcomingExpense.objects.filter(uid=uid).delete()
         Category.objects.filter(uid=uid).delete()
         Tag.objects.filter(uid=uid).delete()
@@ -125,6 +146,7 @@ class Command(BaseCommand):
                 uid=uid,
                 source=source_name,
                 defaults={
+                    "source_id": generate_source_id(date.today()),
                     "acc_type": acc_type,
                     "currency": "PHP",
                     "amount": amount,
@@ -135,7 +157,7 @@ class Command(BaseCommand):
                 obj.acc_type = acc_type
                 obj.currency = "PHP"
                 obj.save(update_fields=["amount", "acc_type", "currency"])
-            spend.append(source_name)
+            spend.append(obj.source_id)
         profile = AppProfile.objects.get(user_id=uid)
         profile.spend_accounts = spend[:3]
         profile.save(update_fields=["spend_accounts"])
@@ -150,11 +172,12 @@ class Command(BaseCommand):
             tag_row.tags = TAGS
             tag_row.save(update_fields=["tags"])
 
-    def _seed_transactions(self, uid: str) -> int:
+    def _seed_transactions(self, uid: str, months: int = DEFAULT_SEED_MONTHS) -> int:
         today = date.today()
         rng = random.Random(42)
         tx_rows: list[Transaction] = []
         tx_index = 0
+        source_ids = {s.source: s.source_id for s in PaymentSource.objects.filter(uid=uid)}
 
         def add_tx(
             *,
@@ -176,7 +199,7 @@ class Command(BaseCommand):
                     description=description,
                     amount=amount,
                     category=category,
-                    source=source,
+                    source=source_ids[source],
                     currency="PHP",
                     tags=tags or [],
                     bill="",
@@ -185,8 +208,7 @@ class Command(BaseCommand):
             )
             tx_index += 1
 
-        for month_offset in range(11, -1, -1):
-            ref = today.replace(day=1) - timedelta(days=month_offset * 28)
+        for ref in _month_starts(today, months):
             year, month = ref.year, ref.month
             last_day = monthrange(year, month)[1]
             month_end = date(year, month, last_day)
@@ -292,7 +314,7 @@ class Command(BaseCommand):
             [
                 UpcomingExpense(
                     uid=uid,
-                    name="Rent — July",
+                    name=f"Rent — {next_month:%B}",
                     amount=Decimal("18000.00"),
                     due_date=next_month,
                     start_date=today,
@@ -326,23 +348,58 @@ class Command(BaseCommand):
             ]
         )
 
+    def _seed_balance_history(self, uid: str) -> None:
+        """Write day-end balance snapshots (normally produced by the nightly job).
+
+        Mirrors finance.logic.balance_snapshots: opening = current amount - sum(transactions),
+        then a running balance per day. Computed in memory; the per-day persist helper
+        re-reads every transaction and is too slow for a multi-year seed.
+        """
+        sources = list(PaymentSource.objects.filter(uid=uid))
+        txs = list(Transaction.objects.filter(uid=uid).order_by("date"))
+        if not txs:
+            return
+        by_source: dict[str, dict[date, Decimal]] = {s.source_id: {} for s in sources}
+        for tx in txs:
+            day_map = by_source.get(tx.source)
+            if day_map is not None:
+                day_map[tx.date] = day_map.get(tx.date, Decimal("0.00")) + tx.amount
+        today = date.today()
+        rows: list[BalanceSnapshot] = []
+        for source in sources:
+            day_map = by_source[source.source_id]
+            balance = (Decimal(source.amount) - sum(day_map.values(), Decimal("0.00"))).quantize(Decimal("0.01"))
+            day = txs[0].date
+            while day <= today:
+                balance += day_map.get(day, Decimal("0.00"))
+                rows.append(
+                    BalanceSnapshot(
+                        uid=uid,
+                        source=source.source_id,
+                        snapshot_date=day,
+                        closing_balance=balance.quantize(Decimal("0.01")),
+                        currency=source.currency,
+                    )
+                )
+                day += timedelta(days=1)
+        BalanceSnapshot.objects.bulk_create(rows, batch_size=1000)
+
     def _recompute_balances(self, uid: str, profile: AppProfile) -> None:
-        source_totals = {
-            row["source"]: (row["total"] or Decimal("0.00"))
-            for row in Transaction.objects.filter(uid=uid).values("source").annotate(total=Sum("amount"))
-        }
+        # Final balances are the intended PAYMENT_SOURCES amounts; the seeded history
+        # implies each account's opening balance (summing only the history would drive
+        # the spending wallets deeply negative over multi-year seeds).
+        target_balances = {name: amount for name, _, amount in PAYMENT_SOURCES}
         sources = list(PaymentSource.objects.filter(uid=uid))
         for source in sources:
-            if source.source == "unknown":
-                continue
-            source.amount = Decimal(source_totals.get(source.source, Decimal("0.00"))).quantize(Decimal("0.01"))
+            if source.source in target_balances:
+                source.amount = target_balances[source.source].quantize(Decimal("0.01"))
         if sources:
             PaymentSource.objects.bulk_update(sources, ["amount"])
 
         snapshot, _ = FinancialSnapshot.objects.get_or_create(uid=uid)
         calculator = Calculator(profile)
         spend_accounts = set(profile.spend_accounts or [])
-        spend_sources = [s for s in sources if s.source in spend_accounts]
+        spend_sources = [s for s in sources if s.source_id in spend_accounts]
         debts = list(UpcomingExpense.objects.for_user(uid).get_current_month().filter(paid_flag=False))
         type_totals = calculator.calc_acc_types(sources)
         snapshot.total_assets = calculator.calc_total_assets(sources)

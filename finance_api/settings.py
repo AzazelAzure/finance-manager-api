@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 import os
 import sys
 from finance.management.logging_config import logging_config
@@ -223,6 +224,7 @@ MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "finance.middleware.db_hit_counter.DBHitCounterMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -287,6 +289,13 @@ _use_postgres = (
     and _db_password
 )
 
+# Deployed stacks set REQUIRE_POSTGRES=1 so a missing/typo'd DB_* variable fails
+# startup instead of silently serving an empty SQLite database.
+if _env_bool("REQUIRE_POSTGRES", default=False) and not _use_postgres:
+    raise ImproperlyConfigured(
+        "REQUIRE_POSTGRES is set but DB_ENGINE/DB_NAME/DB_USER/DB_PASSWORD are not all provided."
+    )
+
 if _use_postgres:
     DATABASES = {
         "default": {
@@ -344,6 +353,10 @@ AXES_FAILURE_LIMIT = 5
 AXES_COOLOFF_TIME = 1  # hours
 AXES_RESET_ON_SUCCESS = True
 AXES_LOCKOUT_PARAMETERS = ["username", "ip_address"]
+# django-ipware is not installed, so the IPWARE settings below are inert; axes would
+# lock out on the proxy's address. Resolve the real client IP with the same
+# proxy-aware helper observability uses (honors OBSERVABILITY_TRUST_PROXY_IP).
+AXES_CLIENT_IP_CALLABLE = "finance.utils.observability_helpers.client_ip_from_request"
 AXES_IPWARE_PROXY_COUNT = int(os.getenv("AXES_IPWARE_PROXY_COUNT", "1") or "1")
 AXES_IPWARE_META_PRECEDENCE_ORDER = (
     "HTTP_X_FORWARDED_FOR",
@@ -367,6 +380,7 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.0/howto/static-files/
 
 STATIC_URL = "static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
 
 # drf-spectacular settings
 SPECTACULAR_SETTINGS = {

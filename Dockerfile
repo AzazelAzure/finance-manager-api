@@ -19,6 +19,9 @@ RUN uv sync --frozen
 
 COPY . .
 
+# Bundle admin/DRF static files for whitenoise; SECRET_KEY is a throwaway for this build step only.
+RUN SECRET_KEY=build-only uv run python manage.py collectstatic --noinput
+
 RUN chmod +x /app/docker-entrypoint.sh
 
 EXPOSE 8000
