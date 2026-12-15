@@ -7,6 +7,9 @@ Attributes:
     user_update_base_currency: Updates the base currency for a user.
     user_get_base_currency: Retrieves the base currency for a user.
     user_get_totals: Retrieves the totals for a user.
+    account_create: Creates a login account and records ToS acceptance.
+    account_change_password: Sets a new password for a login account.
+    account_delete: Deletes a login account.
 """
 # TODO: Update logging
 
@@ -14,13 +17,15 @@ Attributes:
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import transaction
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from loguru import logger
 from rest_framework.exceptions import ValidationError
 
 import finance.logic.validators as validator
 from finance.api_tools.query_utils import apply_transaction_filters
+from finance.api_tools.tos import record_tos_acceptance
 from finance.logic.fincalc import Calculator
 from finance.logic.source_linkage import (
     ids_to_names,
@@ -244,3 +249,48 @@ def user_get_totals(uid, *args, **kwargs):
     }
 
 
+# --- Login account operations (django.contrib.auth User) ---
+
+class AccountConflictError(Exception):
+    """Raised when a new account's username or email is already in use."""
+
+    def __init__(self, field: str, message: str):
+        super().__init__(message)
+        self.field = field
+        self.message = message
+
+
+_EMAIL_TAKEN = "This email is already registered. Sign in instead."
+
+
+def account_create(username: str, email: str, password: str, tos_version):
+    """Create a login account and record its ToS acceptance atomically.
+
+    ``username`` and ``email`` are normalized here (stripped; email lowercased).
+    Raises ``AccountConflictError`` when either is already in use.
+    """
+    User = get_user_model()
+    username = username.strip()
+    email = email.strip().lower()
+    if User.objects.filter(username__iexact=username).exists():
+        raise AccountConflictError("username", "This username is already taken.")
+    if User.objects.filter(email__iexact=email).exists():
+        raise AccountConflictError("user_email", _EMAIL_TAKEN)
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(username=username, email=email, password=password)
+            record_tos_acceptance(user.appprofile, tos_version)
+    except IntegrityError as exc:
+        raise AccountConflictError("user_email", _EMAIL_TAKEN) from exc
+    return user
+
+
+def account_change_password(user, new_password: str) -> None:
+    """Set and save a new password for ``user``."""
+    user.set_password(new_password)
+    user.save()
+
+
+def account_delete(user) -> None:
+    """Permanently delete ``user`` and everything that cascades from it."""
+    user.delete()
