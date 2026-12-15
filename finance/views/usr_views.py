@@ -2,8 +2,6 @@
 # Django imports
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from django.contrib.auth import get_user_model
-from django.db import IntegrityError, transaction
 from rest_framework import status
 from rest_framework.permissions import BasePermission
 from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiTypes
@@ -12,7 +10,7 @@ from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiType
 
 # Serializer Imports
 from finance.api_tools.serializers.base_serializers import UserSerializer, PasswordChangeSerializer
-from finance.api_tools.tos import record_tos_acceptance
+from finance.services import user_services
 
 
 class IsAuthenticatedOrCreateOnly(BasePermission):
@@ -65,48 +63,21 @@ class UserView(APIView):
     permission_classes = [IsAuthenticatedOrCreateOnly]
 
     def post(self, request):
-        # Get user model
-        User = get_user_model()
-
         # Check if all user credentials provided
         serializer = UserSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         # Create user (use validated_data: write_only fields like password are omitted from .data)
         vd = serializer.validated_data
-        username = vd["username"].strip()
-        email = vd["user_email"].strip().lower()
-        if User.objects.filter(username__iexact=username).exists():
-            return Response(
-                {"username": ["This username is already taken."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if User.objects.filter(email__iexact=email).exists():
-            return Response(
-                {
-                    "user_email": [
-                        "This email is already registered. Sign in instead.",
-                    ]
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         try:
-            with transaction.atomic():
-                user = User.objects.create_user(
-                    username=username,
-                    email=email,
-                    password=vd["password"],
-                )
-                record_tos_acceptance(user.appprofile, vd["tos_version"])
-        except IntegrityError:
-            return Response(
-                {
-                    "user_email": [
-                        "This email is already registered. Sign in instead.",
-                    ]
-                },
-                status=status.HTTP_400_BAD_REQUEST,
+            user_services.account_create(
+                username=vd["username"],
+                email=vd["user_email"],
+                password=vd["password"],
+                tos_version=vd["tos_version"],
             )
+        except user_services.AccountConflictError as exc:
+            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response({'message': "User created successfully"}, status=status.HTTP_201_CREATED)
     
     def get(self, request):
@@ -117,9 +88,7 @@ class UserView(APIView):
         serializer = PasswordChangeSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         
-        user = request.user
-        user.set_password(serializer.validated_data['new_password'])
-        user.save()
+        user_services.account_change_password(request.user, serializer.validated_data['new_password'])
         return Response({'message': "Password updated successfully"}, status=status.HTTP_200_OK)
     
     def delete(self, request):
@@ -127,8 +96,7 @@ class UserView(APIView):
         if not password or not request.user.check_password(password):
             return Response({'message': "Password verification failed."}, status=status.HTTP_403_FORBIDDEN)
             
-        user = request.user
-        user.delete()
+        user_services.account_delete(request.user)
         return Response({'message': "User deleted successfully"}, status=status.HTTP_200_OK)
     
 

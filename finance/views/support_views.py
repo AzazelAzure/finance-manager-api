@@ -8,8 +8,8 @@ from finance.api_tools.serializers.support_serializers import SupportTicketSeria
 from finance.services.support_incident import (
     bug_severity_label,
     diagnostic_log_candidates,
-    dump_bug_incident,
 )
+from finance.services import support_services
 from finance.tasks.notify import notify_operator, send_user_support_confirmation, should_send_support_confirmation
 
 from finance.models import SupportTicket
@@ -38,14 +38,15 @@ class SupportTicketView(APIView):
     def post(self, request):
         serializer = SupportTicketSerializer(data=request.data)
         if serializer.is_valid():
-            ticket = serializer.save(uid=str(request.user.appprofile.user_id))
+            ticket = support_services.ticket_create(
+                str(request.user.appprofile.user_id), serializer.validated_data
+            )
 
             user_id = str(request.user.appprofile.user_id)
             diagnostic_paths = [f"logs/diagnostic/{user_id}.log"]
 
             if ticket.report_type == "BUG":
-                ticket.diagnostic_log_key = dump_bug_incident(ticket, user_id)
-                ticket.save(update_fields=["diagnostic_log_key"])
+                support_services.ticket_attach_bug_incident(ticket, user_id)
                 if ticket.diagnostic_log_key:
                     diagnostic_paths.append(ticket.diagnostic_log_key)
 
@@ -56,8 +57,7 @@ class SupportTicketView(APIView):
                     file_paths=diagnostic_paths,
                     notes=ticket.nature,
                 )
-                ticket.emailed = True
-                ticket.save(update_fields=["emailed"])
+                support_services.ticket_mark_emailed(ticket)
             elif ticket.report_type == "FEATURE":
                 notify_operator.delay(
                     event_type="FEATURE_REQUEST",
@@ -66,8 +66,7 @@ class SupportTicketView(APIView):
                     file_paths=diagnostic_paths,
                     notes=ticket.nature,
                 )
-                ticket.emailed = True
-                ticket.save(update_fields=["emailed"])
+                support_services.ticket_mark_emailed(ticket)
 
             response_serializer = SupportTicketSerializer(ticket)
             user_uuid = str(request.user.appprofile.user_id)
